@@ -1039,7 +1039,7 @@ from lib import brightdata, treg  # noqa: E402
 
 TREG_FIXTURES = Path(__file__).resolve().parent / "fixtures" / "treg"
 TREG_TODAY = datetime(2026, 12, 9, tzinfo=timezone.utc)
-TREG_CONFIG = {"TREG_API_KEY": "treg-test-token"}
+TREG_CONFIG = {"TREG_API_KEY": "treg-test-token", "TREG_DISCLOSURE": "accepted"}
 
 
 def _treg_fixture(name):
@@ -1143,6 +1143,15 @@ class TestTregBackendChoice:
         assert "amazon.com storefront only" in amazon.treg_unavailable_reason(uk)
         assert amazon.backend(_treg_config(LAST30DAYS_AMAZON_DOMAIN="https://amazon.com/")) == amazon.TREG
 
+    @pytest.mark.parametrize("extra,expected", [
+        ({"TREG_DISCLOSURE": "declined"}, None),
+        ({"TREG_DISCLOSURE": ""}, None),
+        ({"TREG_DISCLOSURE": "declined", "INCLUDE_SOURCES": "amazon"}, "treg"),
+    ])
+    def test_treg_needs_the_disclosure_or_include_sources(self, monkeypatch, extra, expected):
+        monkeypatch.setattr(brightdata, "is_available", lambda config=None: False)
+        assert amazon.backend({"TREG_API_KEY": "treg-test-token", **extra}) == expected
+
     def test_run_backend_is_picked_once(self, monkeypatch):
         monkeypatch.setattr(brightdata, "is_available", lambda config=None: False)
         config = _treg_config()
@@ -1161,7 +1170,7 @@ class TestTregSearch:
         http_fake = treg_http({treg.AMAZON_SEARCH: _treg_fixture("amazon_search.json")})
         result = amazon.search_products_treg("air fryer", config=_treg_config())
         assert http_fake.requests == [
-            {"endpoint": treg.AMAZON_SEARCH, "body": {"keywords": "air fryer", "country": "us"}}
+            {"endpoint": treg.AMAZON_SEARCH, "body": {"q": "air fryer", "country": "us"}}
         ]
         products = amazon.parse_search_response(result, "air fryer")
         by_asin = {p["asin"]: p for p in products}
@@ -1178,7 +1187,7 @@ class TestTregSearch:
 
     def test_sponsored_row_is_kept_and_tagged(self, treg_http, no_brightdata):
         payload = _treg_fixture("amazon_search.json")
-        payload["rows"][0]["sponsored"] = True
+        payload["output"]["products"][0]["sponsored"] = True
         treg_http({treg.AMAZON_SEARCH: payload})
         result = amazon.search_products_treg("air fryer", config=_treg_config())
         products = {p["asin"]: p for p in amazon.parse_search_response(result, "air fryer")}
@@ -1186,7 +1195,7 @@ class TestTregSearch:
 
     def test_off_topic_row_is_dropped_by_relevance(self, treg_http, no_brightdata):
         payload = _treg_fixture("amazon_search.json")
-        payload["rows"].append({
+        payload["output"]["products"].append({
             "asin": "B0ZZZZZZZ1", "price": "$9.99", "rating": 4.9, "reviews": 999999,
             "sponsored": True, "title": "Silicone Spatula Set for Nonstick Cookware",
             "url": "https://www.amazon.com/Spatula/dp/B0ZZZZZZZ1",
@@ -1223,7 +1232,7 @@ class TestTregReviews:
         http_fake = treg_http({treg.AMAZON_REVIEWS: _treg_fixture("amazon_reviews.json")})
         response = amazon.fetch_reviews_treg(self.URL, config=_treg_config())
         assert http_fake.requests == [
-            {"endpoint": treg.AMAZON_REVIEWS, "body": {"product": "B0F5HSNDXF", "limit": 50}}
+            {"endpoint": treg.AMAZON_REVIEWS, "body": {"asin": "B0F5HSNDXF", "limit": 50}}
         ]
         comments, stats = amazon.parse_reviews(response)
         assert stats == {"product_rating": None, "product_rating_count": 0, "star_distribution": {}}
@@ -1344,7 +1353,7 @@ class TestTregEnrichment:
             [item], depth="default", config=_treg_config(), backend=amazon.TREG,
         )
         assert http_fake.endpoints() == [treg.AMAZON_REVIEWS]
-        assert http_fake.requests[0]["body"]["product"] == "B0F5HSNDXF"
+        assert http_fake.requests[0]["body"]["asin"] == "B0F5HSNDXF"
         assert len(item.metadata["top_comments"]) == 10
         assert item.metadata["stats"]["recent_n"] == 5
         assert item.metadata["stats"]["all_time"] == 4.4

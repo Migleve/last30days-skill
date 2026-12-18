@@ -419,6 +419,26 @@ class TestEnrichArticles(unittest.TestCase):
             arts = enrich_articles(self._person_items(), "Matt Van Horn", token="fake")
             self.assertEqual([], arts)
 
+    def test_pinned_person_profile_is_read_instead_of_a_matching_author(self):
+        # A person run already pinned the subject's profile: a same-name post
+        # author elsewhere must never be re-resolved as the subject.
+        pinned = "https://www.linkedin.com/in/matt-pinned"
+        with mock.patch(
+            "lib.linkedin.http.request", return_value={"name": "Matt Van Horn", "articles": []}
+        ) as mock_request:
+            enrich_articles(
+                self._person_items(), "Matt Van Horn", token="fake", person_url=pinned,
+            )
+            self.assertEqual(pinned, mock_request.call_args.kwargs["params"]["url"])
+
+    def test_unconfirmed_person_run_reads_no_author_profile(self):
+        with mock.patch("lib.linkedin.http.request") as mock_request:
+            arts = enrich_articles(
+                self._person_items(), "Matt Van Horn", token="fake", person_url="",
+            )
+            self.assertEqual([], arts)
+            mock_request.assert_not_called()
+
     def test_no_author_url_no_call(self):
         items = [{"author": "Matt Van Horn", "author_url": ""}]
         with mock.patch("lib.linkedin.http.request") as mock_request:
@@ -608,11 +628,11 @@ def test_treg_rows_become_items_with_author_url_date_and_engagement(treg_transpo
 
     result, items = _treg_items()
 
-    assert fake.requests[0]["url"] == "https://treg.to/call/anyapi.linkedin.search.posts"
-    assert fake.requests[0]["body"]["query"] == "Figma"
+    assert fake.requests[0]["url"] == "https://treg.to/call/treg.linkedin.search.posts"
+    assert fake.requests[0]["body"]["q"] == "Figma"
     assert "error" not in result
-    by_id = {item["id"]: item for item in items}
-    top = by_id["7600000000000000001"]
+    by_author = {item["author"]: item for item in items}
+    top = by_author["Priya Halvorsen"]
     assert top["author"] == "Priya Halvorsen"
     assert top["author_url"] == "https://www.linkedin.com/in/priya-halvorsen-example"
     assert top["url"].startswith("https://www.linkedin.com/posts/priya-halvorsen-example_")
@@ -620,7 +640,7 @@ def test_treg_rows_become_items_with_author_url_date_and_engagement(treg_transpo
     assert top["engagement"]["likes"] == 1667
     assert top["engagement"]["comments"] == 100
     assert top["is_article"] is False
-    article = by_id["7600000000000000002"]
+    article = by_author["Tomas Ekwueme"]
     assert article["is_article"] is True
     assert article["relevance"] > top["relevance"]
 
@@ -630,7 +650,7 @@ def test_treg_out_of_window_post_is_dropped_by_date_filter(treg_transport):
 
     result, _ = _treg_items()
     raw = _linkedin.parse_linkedin_response(result)  # no window: the parser keeps all
-    assert "7600000000000000004" in {item["id"] for item in raw}
+    assert "Rafael Osei" in {item["author"] for item in raw}
 
     normalized = _normalize.normalize_source_items("linkedin", raw, _FROM, _TO)
     kept = _normalize.filter_by_date_range(normalized, _FROM, _TO)
@@ -671,7 +691,7 @@ def test_treg_search_sends_the_window_bucket(treg_transport, monkeypatch):
 
     _treg_items()
 
-    assert fake.requests[0]["body"] == {"query": "Figma", "datePosted": "last-week"}
+    assert fake.requests[0]["body"] == {"q": "Figma", "date_posted": "last-week"}
 
 
 def test_treg_402_ends_lane_as_payment_required(treg_transport):
@@ -745,7 +765,7 @@ def test_pipeline_runs_linkedin_on_treg_without_scrapecreators(treg_transport):
 
     items, artifact = _retrieve_linkedin(dict(_TREG_CONFIG))
 
-    assert [r["url"] for r in fake.requests] == ["https://treg.to/call/anyapi.linkedin.search.posts"]
+    assert [r["url"] for r in fake.requests] == ["https://treg.to/call/treg.linkedin.search.posts"]
     assert {item["author"] for item in items} >= {"Priya Halvorsen", "Tomas Ekwueme"}
     assert artifact == {}
 
@@ -797,6 +817,80 @@ def test_doctor_reports_treg_backend_ready():
     assert both["active_backend"] is None
 
 
+_TREG_ACCEPTED = {"TREG_API_KEY": "treg-test-token", "TREG_DISCLOSURE": "accepted"}
+
+
+def test_accepted_treg_with_scrapecreators_searches_on_scrapecreators(treg_transport):
+    from lib import pipeline
+
+    fake = treg_transport()
+    config = dict(_TREG_ACCEPTED, SCRAPECREATORS_API_KEY="dummy-sc-key")
+    assert "linkedin" in pipeline.available_sources(dict(config))
+
+    with mock.patch("lib.linkedin.search_linkedin", return_value={"posts": []}) as sc_search, \
+            mock.patch("lib.linkedin.enrich_articles", return_value=[]):
+        _retrieve_linkedin(config)
+
+    assert sc_search.call_count == 1
+    assert fake.requests == []
+
+
+@pytest.mark.parametrize("opt_in", [{}, {"INCLUDE_SOURCES": "linkedin"}])
+def test_proxy_sentinel_routes_default_on_linkedin_to_treg(treg_transport, opt_in):
+    from lib import proxy
+
+    fake = treg_transport(_fixture("linkedin_search_figma.json"))
+    config = dict(_TREG_ACCEPTED, SCRAPECREATORS_API_KEY=proxy.SENTINEL, **opt_in)
+    with mock.patch("lib.linkedin.search_linkedin", return_value={"posts": []}) as sc_search, \
+            mock.patch("lib.linkedin.enrich_articles", return_value=[]):
+        _retrieve_linkedin(config)
+    if opt_in:
+        # Opted in: the hosted ScrapeCreators lane serves, as before.
+        assert sc_search.call_count == 1
+        assert fake.requests == []
+    else:
+        # On only through the treg disclosure: treg serves, not the proxy.
+        assert sc_search.call_count == 0
+        assert [r["url"] for r in fake.requests] == ["https://treg.to/call/treg.linkedin.search.posts"]
+
+
+def test_run_picks_the_linkedin_backend_with_its_search_list():
+    from lib import linkedin, proxy
+
+    config = dict(_TREG_ACCEPTED, SCRAPECREATORS_API_KEY=proxy.SENTINEL)
+    assert linkedin.search_backend(config) == linkedin.TREG
+    assert linkedin.search_backend(config, ["linkedin"]) == linkedin.SCRAPECREATORS
+    assert linkedin.search_backend(dict(config, TREG_DISCLOSURE="declined")) == linkedin.SCRAPECREATORS
+    picked = dict(config)
+    assert linkedin.run_search_backend(picked, ["reddit", "linkedin"]) == linkedin.SCRAPECREATORS
+    # A stream copy keeps the run's choice.
+    assert linkedin.run_search_backend(dict(picked)) == linkedin.SCRAPECREATORS
+
+
+def test_treg_402_leaves_an_out_of_balance_marker_until_a_call_succeeds(treg_transport):
+    from lib import treg
+
+    treg_transport(_http_402())
+    _retrieve_linkedin(dict(_TREG_ACCEPTED))
+    assert treg.out_of_balance()
+
+    treg_transport(_fixture("linkedin_search_figma.json"))
+    _retrieve_linkedin(dict(_TREG_ACCEPTED))
+    assert treg.out_of_balance() is None
+
+
+def test_doctor_reports_accepted_treg_linkedin_ready_by_default():
+    from lib import doctor
+
+    record = doctor._linkedin_record(dict(_TREG_ACCEPTED))
+    assert record["status"] == "ok"
+    assert record["active_backend"] == "treg"
+    assert "disclosure accepted" in record["note"]
+    both = doctor._linkedin_record(dict(_TREG_ACCEPTED, SCRAPECREATORS_API_KEY="dummy-sc-key"))
+    assert both["status"] == "ok"
+    assert both["active_backend"] == "scrapecreators"
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -817,3 +911,46 @@ def test_oversized_narrow_page_leaves_room_for_covering_bucket():
         "last-month", "last-year",
     ]
     assert result["posts"] == [*recent[:5], older]
+
+
+def test_treg_pinned_person_profile_is_read_not_the_matching_author(treg_transport):
+    config = dict(_TREG_CONFIG)
+    fake = treg_transport(_fixture("linkedin_search_person.json"), _PERSON_POSTS)
+
+    result = _linkedin.search_linkedin_treg("Noor Castellanos", _FROM, _TO, config)
+    items = _linkedin.parse_linkedin_response(result, from_date=_FROM, to_date=_TO)
+    _linkedin.enrich_author_posts_treg(
+        items, "Noor Castellanos", config, _FROM, _TO,
+        person_url="https://www.linkedin.com/in/noor-pinned",
+    )
+
+    posts_calls = [r for r in fake.requests if r["url"].endswith("/treg.linkedin.user.posts")]
+    assert [call["body"] for call in posts_calls] == [{"linkedin_handle": "noor-pinned"}]
+
+
+def test_treg_unconfirmed_person_run_reads_no_author_posts(treg_transport):
+    config = dict(_TREG_CONFIG)
+    fake = treg_transport(_fixture("linkedin_search_person.json"), _PERSON_POSTS)
+
+    result = _linkedin.search_linkedin_treg("Noor Castellanos", _FROM, _TO, config)
+    items = _linkedin.parse_linkedin_response(result, from_date=_FROM, to_date=_TO)
+    extra = _linkedin.enrich_author_posts_treg(items, "Noor Castellanos", config, _FROM, _TO, person_url="")
+
+    assert extra == []
+    assert len(fake.requests) == 1
+
+
+def test_pinned_person_profile_follows_the_person_run_identity():
+    from lib import person as _person
+    from lib import pipeline as _pipeline
+
+    assert _pipeline._pinned_person_profile({}) is None
+    ctx = _person.PersonContext(full_name="Noor Castellanos")
+    assert _pipeline._pinned_person_profile({"_person": ctx}) == ""
+    ctx.linkedin_url = "https://www.linkedin.com/in/noor-pinned"
+    ctx.set_identity(_person.IDENTITY_UNCERTAIN)
+    assert _pipeline._pinned_person_profile({"_person": ctx}) == ""
+    ctx.set_identity(_person.IDENTITY_HEDGED)
+    assert _pipeline._pinned_person_profile({"_person": ctx}) == "https://www.linkedin.com/in/noor-pinned"
+    ctx.set_identity(_person.IDENTITY_CONFIRMED)
+    assert _pipeline._pinned_person_profile({"_person": ctx}) == "https://www.linkedin.com/in/noor-pinned"
