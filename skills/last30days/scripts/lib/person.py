@@ -17,7 +17,6 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
-# Personal-mail providers: an address here says nothing about an employer.
 FREEMAIL_DOMAINS = frozenset({
     "gmail.com", "googlemail.com",
     "msn.com", "icloud.com", "me.com", "mac.com",
@@ -28,7 +27,6 @@ FREEMAIL_DOMAINS = frozenset({
     "qq.com", "163.com", "126.com", "naver.com",
 })
 
-# Providers with per-country domains (yahoo.co.uk, hotmail.fr, gmx.de).
 FREEMAIL_PROVIDER_LABELS = frozenset({
     "yahoo", "hotmail", "outlook", "live", "aol", "gmx", "yandex",
 })
@@ -44,12 +42,8 @@ LINKEDIN_STATUSES = (
     LINKEDIN_EXCLUDED,
 )
 
-# How sure the run is that the resolved profile is this person.
 IDENTITY_CONFIRMED = "confirmed"
-# One exact-name profile and nothing to check it against: "likely match, not
-# confirmed". Its facts may be shown; nothing from it is trusted.
 IDENTITY_HEDGED = "hedged"
-# Several candidates fit, none did, or the lookup could not run.
 IDENTITY_UNCERTAIN = "uncertain"
 IDENTITY_NOT_CHECKED = "not checked"
 IDENTITY_STATUSES = (
@@ -67,7 +61,6 @@ def is_freemail_domain(domain: str) -> bool:
     if domain in FREEMAIL_DOMAINS:
         return True
     label, _, suffix = domain.partition(".")
-    # yahoo.co.uk or hotmail.com.br, but not outlook-freight.example.
     return (
         label in FREEMAIL_PROVIDER_LABELS
         and bool(suffix)
@@ -150,55 +143,32 @@ class PersonContext:
     full_name: str
     employer_name: str = ""
     employer_domain: str = ""
-    # Domain of a work address; "" for a personal-mail address or none.
     email_domain: str = ""
-    # The full address, for a lookup only. Never logged or serialized.
     email: str = field(default="", repr=False)
-    # The user's own --linkedin URL, or a discovered profile once confirmed.
     linkedin_url: str = ""
-    # A profile URL the host found by search (--linkedin-candidate). Never
-    # user-supplied, never consent to a paid read, and trusted only after
-    # its name and an anchor match.
     linkedin_candidate_url: str = ""
-    # The host marked the topic as a person (--person).
+    host_company_names: list[str] = field(default_factory=list)
+    host_company_unmatched: bool = False
     person_flagged: bool = False
     identity_status: str = IDENTITY_NOT_CHECKED
-    # Why the identity is not confirmed, in plain words, or "".
     identity_reason: str = ""
-    # Text anchors an item must match to count as this person.
     anchors: list[str] = field(default_factory=list)
-    # No anchor and no user-supplied profile: identity is uncertain.
     identity_weak: bool = False
     linkedin_status: str | None = None
     match_basis: list[str] = field(default_factory=list)
     linkedin_mismatch: str = ""
     profile: dict = field(default_factory=dict)
     bio: dict = field(default_factory=dict)
-    # The person's own site (a personal-tagged profile link) read for a
-    # self-description, confirmed identities only.
     personal_site: dict = field(default_factory=dict)
-    # Dated posts from feeds the person authored, newest first, kept apart
-    # from the LinkedIn posts so that lane's merge never overwrites them.
-    # The pipeline marks each with ``in_window`` once the window is known.
     feed_posts: list[dict] = field(default_factory=list)
     derived_handles: dict = field(default_factory=dict)
-    # Slots in derived_handles found by a name search (likely matches),
-    # not read from the person's own links.
     searched_handles: list[str] = field(default_factory=list)
     older_posts: list[dict] = field(default_factory=list)
     dropped_counts: dict = field(default_factory=dict)
     timed_out: bool = False
-    # Posts from the person's own LinkedIn inside the window, and every
-    # first-party item (LinkedIn posts, authored feed posts, and the resolved
-    # X and GitHub accounts) inside the window. Older activity shows only when the
-    # second count is thin.
     in_window_posts: int = 0
     first_party_in_window: int = 0
-    # True only when the posts read finished; a failed or timed-out read
-    # leaves the post count unknown, not zero.
     posts_read: bool = False
-    # Older background from the open web for a quiet, confirmed person:
-    # ``{"status": ..., "pages": [...]}``, or {} when the lane did not run.
     background: dict = field(default_factory=dict)
 
     def add_anchor(self, anchor: str) -> None:
@@ -244,6 +214,8 @@ class PersonContext:
             "person_flagged": self.person_flagged,
             "identity_status": self.identity_status,
             "identity_reason": self.identity_reason,
+            "host_company_names": list(self.host_company_names),
+            "host_company_unmatched": self.host_company_unmatched,
             "anchors": list(self.anchors),
             "identity_weak": self.identity_weak,
             "linkedin_status": self.linkedin_status,
@@ -276,6 +248,7 @@ def build_person_context(
     email: str | None = None,
     linkedin_candidate: str | None = None,
     person: bool = False,
+    host_companies: list[str] | None = None,
 ) -> PersonContext | None:
     """The person context for these flags, or None when none was passed.
 
@@ -294,6 +267,7 @@ def build_person_context(
         )
     ctx = PersonContext(full_name=" ".join((topic or "").split()))
     ctx.person_flagged = person is True
+    ctx.host_company_names = [name.strip() for name in host_companies or [] if name and name.strip()]
     if linkedin_candidate is not None:
         ctx.linkedin_candidate_url = normalize_linkedin_url(linkedin_candidate, "--linkedin-candidate")
     if employer is not None:
@@ -312,11 +286,9 @@ def build_person_context(
     return ctx
 
 
-# -- handle discovery ----------------------------------------------------------
-
 _NON_SITE_HOSTS = (
     "linkedin.com", "x.com", "twitter.com", "github.com", "facebook.com",
-    "instagram.com", "youtube.com", "tiktok.com", "threads.net", "bsky.app",
+    "instagram.com", "youtube.com", "tiktok.com", "threads.net", "threads.com", "bsky.app",
     "medium.com", "substack.com",
 )
 
@@ -439,9 +411,6 @@ def apply_searched_handles(
     return x_handle, github_user
 
 
-# Career: roles from a stored LinkedIn profile, split into current jobs, prior
-# jobs (newest first) and side roles (board, advisor, investor seats) so a
-# board seat never reads as the operating job. Pure functions, no I/O.
 FOUNDING = "founding"
 OPERATING = "operating"
 ADVISOR = "advisor"
@@ -458,7 +427,6 @@ _BOARD_RE = re.compile(
 )
 _ADVISOR_RE = re.compile(r"\b(?:advisor|adviser|advisory)\b", re.IGNORECASE)
 _INVESTOR_RE = re.compile(r"\b(?:investor(?!\s+relations)|angel|limited\s+partner)\b", re.IGNORECASE)
-# A title naming a job the person does, once any board phrase is removed.
 _OPERATING_RE = re.compile(
     r"\b(?:ceo|cto|coo|cfo|cmo|cpo|cro|ciso|chief|president|vp|svp|evp|vice\s+president"
     r"|head|director|manager|engineer|lead|officer|partner|principal|owner|scientist"
@@ -488,6 +456,16 @@ def classify_role_kind(title: Any) -> str:
     if _OPERATING_RE.search(_BOARD_RE.sub(" ", text)):
         return OPERATING
     return side[0]
+
+
+def names_side_seat(title: Any) -> bool:
+    """True when a title carries any advisor, board or investor wording and is
+    not a founder title, even if an operating word ("CEO", "partner") also
+    appears: "Advisor to the CEO" and "Limited Partner" are side seats."""
+    text = str(title or "")
+    if _FOUNDING_RE.search(text):
+        return False
+    return any(pattern.search(text) for pattern in (_ADVISOR_RE, _BOARD_RE, _INVESTOR_RE))
 
 
 def display_date(value: Any) -> str:
@@ -564,7 +542,6 @@ def career_roles(profile: Any) -> dict:
         add(role, True)
     for role in profile.get("history") or []:
         add(role, isinstance(role, dict) and _ongoing(role.get("end_date")))
-    # Newest end first (a role with no end by its start), undated last.
     prior.sort(key=lambda r: (_sort_key(r["end"] or r["start"]), _sort_key(r["start"])), reverse=True)
     return {
         "current": [r for r in current if r["kind"] not in SIDE_KINDS],

@@ -28,7 +28,7 @@ Order of trust:
    profile name matches; otherwise it searches treg by name alone. One
    exact-name row is read. Either way the profile is used like a confirmed
    one (posts, employers as anchors, links) and labeled a likely match
-   ("likely match, not confirmed"). None or several exact-name rows leave
+   ("not verified, matched on name only"). None or several exact-name rows leave
    the identity uncertain. With only a Deepline key the lookup is skipped,
    because Deepline cannot search a bare name.
 
@@ -64,29 +64,26 @@ from . import company_names, deepline, env, grounding, linkedin, log, treg
 from . import person, person_privacy
 from .person import PersonContext, normalize_linkedin_url
 
-# Exa people results read for candidates.
 EXA_RESULT_COUNT = 5
-# The free pre-search gets at most this long, and runs only when enough of the
-# shared deadline is left for the paid profile read after it.
 EXA_SECONDS = 15.0
-# A past position counts only when it ended within this many months of the
-# run month, inclusive.
 RECENT_POSITION_MONTHS = 24
-# Current-role employers added as anchors from an anchored profile.
 MAX_EMPLOYER_ANCHORS = 3
 
 SUPPLIED_BASIS = "LinkedIn URL supplied by user"
 SELF_REPORTED_BASIS = "profile employer is self-reported"
 EMAIL_LOOKUP_BASIS = "LinkedIn profile found by email lookup"
 CANDIDATE_BASIS = "LinkedIn URL found by search, verified"
-HEDGED_BASIS = "only LinkedIn profile with this exact name; nothing to check it against"
-HEDGED_REASON = "likely match, not confirmed"
-CANDIDATE_NAME_BASIS = "LinkedIn profile found by web search for this name; nothing to check it against"
+HEDGED_BASIS = "only LinkedIn profile with this exact name"
+HEDGED_REASON = "not verified, matched on name only"
+CANDIDATE_NAME_BASIS = "LinkedIn profile found by web search for this name"
+HOST_COMPANY_BASIS = (
+    "LinkedIn profile found by web search; its current role at {company} "
+    "matches the company from host research"
+)
 DEEPLINE_NAME_ONLY_REASON = (
     "a name-only LinkedIn lookup needs a treg key; Deepline cannot search a bare name"
 )
 
-# The profile source name for a treg read.
 TREG_SOURCE = "treg"
 
 
@@ -154,9 +151,6 @@ def anchor_supplied_url(ctx: PersonContext) -> None:
         ctx.set_identity(person.IDENTITY_CONFIRMED)
 
 
-# -- matching ------------------------------------------------------------------
-
-
 def _host(value: str) -> str:
     text = (value or "").strip()
     if not text:
@@ -197,8 +191,6 @@ def _domain_label(domain: str | None) -> str:
     return label if len(label) >= 2 else ""
 
 
-# Words a company or its domain adds around the name: "Absolute Software" at
-# absolute.com, "Blackletter" at blackletterfirm.com.
 _COMPANY_FILLER = frozenset({
     "software", "technologies", "technology", "tech", "systems", "solutions",
     "labs", "group", "media", "global", "inc", "hq", "app", "firm", "law",
@@ -441,8 +433,6 @@ def _verify(profile: dict, ctx: PersonContext, today: date | None = None) -> str
             continue
         matched = _role_match(role, ctx)
         if matched:
-            # A history entry with no end ("Present") is a current job, not a
-            # past one: the report must not call that employer former.
             ongoing = str(role.get("end_date") or "").strip().lower() in ("present", "current", "now")
             kind = "current employer" if ongoing else "recent position"
             return f"profile {kind} matches {matched} ({_role_label(role)})"
@@ -466,9 +456,6 @@ def employer_shown_past(ctx: PersonContext) -> bool:
     if any(_role_match(role, ctx) for role in current):
         return False
     return any(_role_match(role, ctx) for role in profile.get("history") or [])
-
-
-# -- context writes ------------------------------------------------------------
 
 
 def _stored_role(role: dict) -> dict:
@@ -509,16 +496,10 @@ def _anchor_profile(ctx: PersonContext, url: str, profile: dict | None, source: 
     if profile is None:
         return
     _store_profile(ctx, profile, source)
-    # Every current position counts, except a board, advisor or investor
-    # seat: that is not the operating employer, so it neither anchors nor
-    # contradicts the run's employer.
     employers: list[str] = []
-    for role in profile.get("current_roles") or []:
+    for role in _operating_roles(profile):
         company = str(role.get("company") or "").strip()
-        if (
-            company and company not in employers
-            and person.classify_role_kind(role.get("title")) not in person.SIDE_KINDS
-        ):
+        if company and company not in employers:
             employers.append(company)
     for company in employers[:MAX_EMPLOYER_ANCHORS]:
         ctx.add_anchor(company)
@@ -536,9 +517,6 @@ def _canonical(url: str | None) -> str:
         return normalize_linkedin_url(url or "")
     except ValueError:
         return ""
-
-
-# -- lanes -----------------------------------------------------------------
 
 
 def _note_name_mismatch(ctx: PersonContext, profile: dict | None) -> None:
@@ -756,12 +734,9 @@ class _TregSearch:
         self.tried: set[str] = set(tried)
         self.rejected = False
         self.failed = False
-        # A treg call ran out of time: the run's deadline is spent.
         self.timed_out = False
-        # Rows whose read failed: as unknown as rows never read.
         self.failed_reads: set[str] = set()
         self.passes: list[tuple[str, dict, str]] = []
-        # Exact-name rows seen, URL -> search text, in first-seen order.
         self.exact: dict[str, str] = {}
 
     def read(self, url: str, *, verify: bool = True) -> dict | None:
@@ -885,13 +860,9 @@ def _treg_look_up(
             search.conclude()
             return
 
-    # The two profile reads are shared with the Exa and host-found
-    # candidates; a row past the cap is never read, and is no failure.
     company = _search_company(ctx)
     if _profile_reads_left(client) > 0 and company:
         search.read_rows(search.search(company=company))
-    # After a timeout the deadline is spent; a second search would only
-    # time out too and hold up the other person lanes.
     if not search.passes and not search.timed_out and _profile_reads_left(client) > 0:
         search.read_rows(search.search())
     search.conclude()
@@ -905,21 +876,55 @@ def _use_likely_match(ctx: PersonContext, url: str, profile: dict, basis: str) -
     ctx.set_identity(person.IDENTITY_HEDGED, HEDGED_REASON)
 
 
+def _operating_roles(profile: dict) -> list[dict]:
+    """Current positions, less any board, advisor or investor seat: such a seat
+    is not the operating employer, so it neither anchors nor contradicts one."""
+    return [
+        role for role in profile.get("current_roles") or []
+        if person.classify_role_kind(role.get("title")) not in person.SIDE_KINDS
+    ]
+
+
+def _host_company_role(profile: dict, host_companies: list[str]) -> str:
+    """The host company the profile names as a current operating employer, else "".
+
+    Exact name keys only: a company whose name merely contains the host's
+    ("Big Apple Dental" for "Apple") is someone else's employer. A board,
+    advisor or investor seat is not employment, and a past role proves
+    nothing about who the person is today.
+    """
+    wanted = {company_names.name_key(name): name for name in host_companies}
+    wanted.pop("", None)
+    if not wanted:
+        return ""
+    for role in _operating_roles(profile):
+        if person.names_side_seat(role.get("title")):
+            continue
+        company = str(role.get("company") or "")
+        key = company_names.name_key(company)
+        if key in wanted:
+            return company.strip() or wanted[key]
+    return ""
+
+
 def _treg_name_only(ctx: PersonContext, client, deadline) -> None:
     """A bare-name lookup. The host's searched URL is read first when its name
     matches; otherwise one exact-name search row is read. Either is used as a
     likely match; none or several rows leave the identity uncertain."""
     other_name: set[str] = set()
     if ctx.linkedin_candidate_url:
-        # Its own search state: a candidate that fails to load must not mark
-        # the name search below as failed.
         candidate = _TregSearch(ctx, client, deadline, None)
         profile = candidate.read(ctx.linkedin_candidate_url, verify=False)
         if profile is not None:
+            company = _host_company_role(profile, ctx.host_company_names)
+            if company:
+                _anchor_profile(ctx, ctx.linkedin_candidate_url, profile, TREG_SOURCE)
+                ctx.match_basis.append(HOST_COMPANY_BASIS.format(company=company))
+                ctx.set_linkedin_status(person.LINKEDIN_CHECKED)
+                return
+            ctx.host_company_unmatched = bool(ctx.host_company_names)
             _use_likely_match(ctx, ctx.linkedin_candidate_url, profile, CANDIDATE_NAME_BASIS)
             return
-        # A candidate that loaded under another name is someone else; one that
-        # failed to load is still a possible namesake.
         other_name = candidate.tried - candidate.failed_reads
     search = _TregSearch(ctx, client, deadline, None)
     rows = [url for url in search.search() if url not in other_name]
@@ -1000,7 +1005,6 @@ def resolve_linkedin(
 
 def _resolve_discovered(ctx, config, deadline, run_id, requested_sources, today) -> None:
     client = deepline.from_config(config, run_id)
-    # Discovered lookups never use the supplied-URL exemption.
     discovered = (
         treg.shared(config)
         if treg_allowed(ctx, config, requested_sources, supplied=False) else None
@@ -1016,7 +1020,6 @@ def _resolve_discovered(ctx, config, deadline, run_id, requested_sources, today)
         rejected = not failed
 
     if client is not None and (anchored or ctx.email):
-        # The run's two profile reads are shared across providers.
         used = discovered.calls_made(treg.PROFILE) if discovered is not None else 0
         if used:
             client.caps[deepline.TOOL_PROFILE] = max(0, client.caps.get(deepline.TOOL_PROFILE, 0) - used)
@@ -1036,24 +1039,12 @@ def _resolve_discovered(ctx, config, deadline, run_id, requested_sources, today)
     else:
         ctx.set_linkedin_status(person.LINKEDIN_NO_KEY)
 
-# -- X and GitHub handles by name search --------------------------------------
-# A person run whose host passed no --x-handle or --github-user, and whose own
-# links named none, searches Google through treg for "<name> site:x.com" and
-# "<name> github". A result counts only when its URL is a profile root
-# (x.com/<handle>, github.com/<user>) and its title carries the person's exact
-# first and last name. One distinct handle is used and labeled a likely match;
-# none or several (namesakes) leave the slot empty. Never runs for an
-# uncertain identity, a one-word name, or without a treg key. Queries carry
-# only the name.
-
-
 def _resolve():
     from . import resolve
 
     return resolve
 
 
-# Seconds the two searches may take together; they run in parallel.
 HANDLE_SEARCH_SECONDS = 20.0
 
 _HANDLE_QUERIES = {
@@ -1061,7 +1052,6 @@ _HANDLE_QUERIES = {
     "github": "{name} github",
 }
 
-# Title pieces: "Name (@handle) / X", "handle (Name) · GitHub", "Name - Title".
 _TITLE_PARTS_RE = re.compile(r"\s+[-|/·–—]\s+|[()]")
 
 
@@ -1090,7 +1080,6 @@ def _title_names(title: str, handle: str) -> Iterable[str]:
         words = part.split()
         if words:
             yield " ".join(words)
-        # Drop one handle or site word at either end, never into the name.
         if len(words) > 2 and words[-1].lower().lstrip("@") in drop:
             yield " ".join(words[:-1])
         if len(words) > 2 and words[0].lower().lstrip("@") in drop:
@@ -1130,8 +1119,6 @@ def matching_handles(slot: str, full_name: str, rows: Iterable[dict]) -> list[st
         if not handle or handle.lower() in {h.lower() for h in found}:
             continue
         title = str(row.get("title") or "")
-        # No word the searched name lacks: name_matches alone would take an
-        # extra word (another surname, the handle) for a middle name.
         if any(
             _words_within(name, full_name) and name_matches(full_name, name)
             for name in _title_names(title, handle)
@@ -1145,7 +1132,6 @@ def should_search_handles(ctx: PersonContext, config: dict) -> bool:
         ctx.identity_trusted
         and len(ctx.full_name.split()) >= 2
         and treg.is_available(config)
-        # Paid treg search: the same consent as a treg person read.
         and (treg.is_accepted(config) or linkedin_opted_in(config))
     )
 
